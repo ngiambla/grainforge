@@ -1,0 +1,66 @@
+name: Train the parts model
+
+# Trains the parts model (scripts/parts/) on Amazon Berkeley Objects photos
+# embedded with SigLIP, then commits the weights and the test report back to
+# the branch. Runs by hand, or on a push to a branch other than main that
+# changes the training code. Photos and embeddings stay in the Actions cache,
+# never in the repository.
+
+on:
+  workflow_dispatch:
+    inputs:
+      epochs:
+        description: Training epochs
+        default: '40'
+  push:
+    branches-ignore: [main]
+    paths:
+      - scripts/parts/**
+      - src/vision/parts-schema.ts
+      - src/vision/parts-model.ts
+      - .github/workflows/parts-model.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: parts-model-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Restore photos and embeddings
+        uses: actions/cache@v4
+        with:
+          path: bench-data/parts
+          key: parts-data-${{ github.run_id }}
+          restore-keys: parts-data-
+      - name: Restore the SigLIP download
+        uses: actions/cache@v4
+        with:
+          path: node_modules/@huggingface/transformers/.cache
+          key: siglip-q8-v1
+      - name: Pick and label the photos
+        run: node scripts/parts/select.ts
+      - name: Embed with SigLIP
+        run: node scripts/parts/embed.ts
+      - name: Train and test
+        run: node scripts/parts/train.ts --epochs=${{ github.event.inputs.epochs || '40' }}
+      - name: Commit the weights and report
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898299+github-actions[bot]@users.noreply.github.com"
+          git add public/models/parts-model.json docs/parts-model-report.md
+          git diff --cached --quiet && exit 0
+          git commit -m "Retrain the parts model"
+          git pull --rebase origin "${GITHUB_REF_NAME}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
