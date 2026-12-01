@@ -24,11 +24,12 @@ import {
 import { buildPlan, buildSteps, JOINTS, methodName, TOOL_BY_ID, TOOLS, type Plan, type Skill } from './plan';
 import { boardSvg } from './ui/diagram';
 import { openPhotoWizard } from './ui/photos';
-import { Preview3D } from './ui/preview3d';
+import { Preview3D, type CameraView } from './ui/preview3d';
 
 const AUTOSAVE_KEY = 'grainforge:autosave';
 const TAB_KEY = 'grainforge:tab';
 const WORKSHOP_KEY = 'grainforge:workshop';
+const THEME_KEY = 'grainforge:theme';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const els = {
@@ -44,6 +45,8 @@ const els = {
   tabs: $('tabs'),
   panel: $('panel'),
   file: $<HTMLInputElement>('file-input'),
+  stats: $('stats'),
+  views: $('views'),
 };
 
 let project: Project = restore() ?? loadProject(exampleText);
@@ -221,11 +224,34 @@ function recompute() {
         el('span', { class: 'chip' }, el('span', { textContent: k }), fmt(v)),
       ),
     );
+    renderStats(plan);
     els.warnings.hidden = plan.warnings.length === 0;
     els.warnings.replaceChildren(el('ul', {}, ...plan.warnings.map((w) => el('li', { textContent: w }))));
   }
   renderTab();
   persist();
+}
+
+function renderStats(p: Plan) {
+  const pieces = p.cutList.reduce((n, r) => n + r.quantity, 0);
+  const stock = p.materials.reduce((n, m) => n + m.buy.reduce((k, b) => k + b.count, 0), 0);
+  const sheets = p.materials.every((m) => m.material.kind === 'sheet');
+  const yieldPct = p.materials.length ? Math.round((p.materials.reduce((n, m) => n + m.yield, 0) / p.materials.length) * 100) : 0;
+  const steps = buildSteps(p, fmt).length;
+  const missing = p.tools.filter((t) => t.owned === false).length;
+  const stat = (value: string, label: string, sub?: string) =>
+    el('div', { class: 'stat' }, el('strong', { textContent: value }), el('span', { textContent: label }), ...(sub ? [el('small', { textContent: sub })] : []));
+  els.stats.replaceChildren(
+    stat(String(pieces), pieces === 1 ? 'piece to cut' : 'pieces to cut', `${p.cutList.length} different parts`),
+    stat(String(stock), sheets ? (stock === 1 ? 'sheet to buy' : 'sheets to buy') : stock === 1 ? 'board to buy' : 'boards to buy', `${yieldPct}% of the wood used`),
+    stat(String(p.joints.length), p.joints.length === 1 ? 'joint' : 'joints', `${steps} build steps`),
+    stat(String(p.tools.length), p.tools.length === 1 ? 'tool' : 'tools', missing ? `${missing} you don't have` : project.workshop.tools ? 'You have them all' : 'Tell us what you own'),
+  );
+  const counts: Record<string, number> = { cuts: p.cutList.length, shopping: p.materials.length, joints: p.joints.length, toollist: p.tools.length, steps };
+  for (const c of els.tabs.querySelectorAll<HTMLElement>('[data-count]')) {
+    const n = counts[c.dataset.count!];
+    c.textContent = n ? String(n) : '';
+  }
 }
 
 function renderTab() {
@@ -246,6 +272,9 @@ function renderTab() {
     steps: () => stepsView(p),
   };
   els.panel.replaceChildren((views[tab] ?? views.cuts!)());
+  els.panel.classList.remove('enter');
+  void els.panel.offsetWidth; // restart the fade-in
+  els.panel.classList.add('enter');
 }
 
 function withBox(p: Plan, view: Node) {
@@ -272,10 +301,17 @@ function cutListView(p: Plan) {
           textContent: `${fmt(r.cutLength)} × ${fmt(r.cutWidth)}${r.strips > 1 ? `  ×${r.strips} strips` : ''}${r.layers > 1 ? `  ×${r.layers} layers` : ''}`,
         }),
         el('td', { class: 'sub-cell', textContent: [r.rip && `Rip: ${methodName(r.rip)}`, `${r.rip ? 'Length: ' : ''}${methodName(r.crosscut)}`].filter(Boolean).join(' · ') }),
-        el('td', { textContent: r.buyAs.name }),
+        el('td', {}, swatch(r.material.id), r.buyAs.name),
       ),
     ),
   );
+}
+
+const SWATCHES = ['#c8955c', '#a8703f', '#d9b48a', '#8c5a2e', '#e0c39b', '#9b7653']; // matches the 3D view
+function swatch(materialId: string) {
+  const s = el('span', { class: 'swatch', ariaHidden: 'true' });
+  s.style.setProperty('--swatch', SWATCHES[Math.max(0, project.materials.findIndex((m) => m.id === materialId)) % SWATCHES.length]!);
+  return s;
 }
 
 function adaptationsBox(p: Plan) {
@@ -551,6 +587,43 @@ let resizeTimer = 0;
 window.addEventListener('resize', () => {
   clearTimeout(resizeTimer);
   resizeTimer = window.setTimeout(() => tab === 'diagrams' && renderTab(), 150);
+});
+
+// ---------- theme ----------
+type Theme = 'auto' | 'light' | 'dark';
+const themeBtn = $('btn-theme');
+function readTheme(): Theme {
+  try {
+    const t = localStorage.getItem(THEME_KEY);
+    return t === 'light' || t === 'dark' ? t : 'auto';
+  } catch {
+    return 'auto';
+  }
+}
+function applyTheme(t: Theme) {
+  if (t === 'auto') delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = t;
+  themeBtn.dataset.mode = t;
+  themeBtn.title = `Theme: ${t === 'auto' ? 'follow system' : t}`;
+  try {
+    if (t === 'auto') localStorage.removeItem(THEME_KEY);
+    else localStorage.setItem(THEME_KEY, t);
+  } catch {
+    // Only a convenience.
+  }
+}
+themeBtn.addEventListener('click', () => {
+  const order: Theme[] = ['auto', 'light', 'dark'];
+  applyTheme(order[(order.indexOf(readTheme()) + 1) % order.length]!);
+});
+applyTheme(readTheme());
+
+// ---------- camera views ----------
+els.views.addEventListener('click', (e) => {
+  const b = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-view]');
+  if (!b) return;
+  for (const x of els.views.querySelectorAll('[data-view]')) x.setAttribute('aria-checked', String(x === b));
+  viewer.setView(b.dataset.view as CameraView);
 });
 
 renderAll();
